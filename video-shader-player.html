@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local Video Shader Player</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Arial, sans-serif;
+    }
+    body {
+      margin: 0;
+      background: #0f0f12;
+      color: #f0f0f0;
+    }
+    .wrap {
+      max-width: 980px;
+      margin: 20px auto;
+      padding: 0 16px 20px;
+    }
+    .controls {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .panel {
+      background: #1a1a20;
+      border: 1px solid #333;
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    label {
+      font-size: 14px;
+    }
+    input[type="range"] {
+      width: 180px;
+      vertical-align: middle;
+    }
+    canvas {
+      width: 100%;
+      max-height: 72vh;
+      display: block;
+      background: #000;
+      border: 1px solid #333;
+      border-radius: 10px;
+    }
+    .help {
+      font-size: 13px;
+      color: #b9b9c4;
+      line-height: 1.45;
+    }
+    #status {
+      font-size: 13px;
+      color: #d4d4de;
+      margin: 8px 0 0;
+      min-height: 1.2em;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2>Video Shader Player (Local File)</h2>
+    <div class="controls panel">
+      <label>
+        1) Choose video:
+        <input id="videoFile" type="file" accept="video/*" />
+      </label>
+      <label>
+        Intensity:
+        <input id="intensity" type="range" min="0" max="1" step="0.01" value="0.25" />
+      </label>
+      <label>
+        Speed:
+        <input id="speed" type="range" min="0" max="3" step="0.01" value="1.0" />
+      </label>
+      <label>
+        <input id="edgeBoostToggle" type="checkbox" />
+        Edge/Luma Boost
+      </label>
+      <label>
+        Edge Strength:
+        <input id="edgeStrength" type="range" min="0" max="3" step="0.01" value="1.6" />
+        <span id="edgeStrengthVal">1.6</span>
+      </label>
+      <label>
+        Motion Blend:
+        <input id="motionBlend" type="range" min="0" max="1" step="0.01" value="0.08" />
+        <span id="motionBlendVal">0.08</span>
+      </label>
+      <label>
+        Export Mbps:
+        <input id="exportBitrate" type="range" min="4" max="40" step="1" value="12" />
+        <span id="exportBitrateVal">12</span>
+      </label>
+      <label>
+        Export FPS:
+        <input id="exportFps" type="range" min="24" max="60" step="1" value="30" />
+        <span id="exportFpsVal">30</span>
+      </label>
+      <span id="exportEstimate" style="font-size:12px;color:#a9a9b8;"></span>
+      <button id="playPause">Play/Pause</button>
+      <button id="exportBtn">Export Shaded Video (WebM)</button>
+    </div>
+    <canvas id="glcanvas"></canvas>
+    <p id="status"></p>
+    <p class="help panel">
+      This uses the extracted remilia-style RGB dot-pattern shader logic on your local video.
+      If nothing appears after selecting a file, click the canvas once (browser autoplay policy).
+    </p>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("glcanvas");
+    const fileInput = document.getElementById("videoFile");
+    const intensityInput = document.getElementById("intensity");
+    const speedInput = document.getElementById("speed");
+    const edgeBoostToggle = document.getElementById("edgeBoostToggle");
+    const edgeStrengthInput = document.getElementById("edgeStrength");
+    const edgeStrengthVal = document.getElementById("edgeStrengthVal");
+    const motionBlendInput = document.getElementById("motionBlend");
+    const motionBlendVal = document.getElementById("motionBlendVal");
+    const exportBitrateInput = document.getElementById("exportBitrate");
+    const exportBitrateVal = document.getElementById("exportBitrateVal");
+    const exportFpsInput = document.getElementById("exportFps");
+    const exportFpsVal = document.getElementById("exportFpsVal");
+    const exportEstimateEl = document.getElementById("exportEstimate");
+    const playPauseBtn = document.getElementById("playPause");
+    const exportBtn = document.getElementById("exportBtn");
+    const statusEl = document.getElementById("status");
+
+    const video = document.createElement("video");
+    video.muted = true;
+    video.loop = true;
+    video.playsInline = true;
+    video.crossOrigin = "anonymous";
+    video.preload = "auto";
+
+    let currentVideoName = "shaded-video";
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+
+    const gl = canvas.getContext("webgl");
+    if (!gl) {
+      alert("WebGL not supported in this browser.");
+      throw new Error("WebGL unsupported");
+    }
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+
+    const vertexSrc = `
+      attribute vec2 a_pos;
+      varying vec2 vUv;
+      void main() {
+        vUv = (a_pos + 1.0) * 0.5;
+        gl_Position = vec4(a_pos, 0.0, 1.0);
+      }
+    `;
+
+    const fragSrc = `
+      precision mediump float;
+      uniform sampler2D tDiffuse;
+      uniform sampler2D tNextDiffuse;
+      uniform float transitionProgress;
+      uniform float time;
+      uniform vec2 textureOffset;
+      uniform float textureScale;
+      uniform vec2 resolution;
+      uniform float shape;
+      uniform float radius;
+      uniform float rotateR;
+      uniform float rotateG;
+      uniform float rotateB;
+      uniform float patternScale;
+      uniform float brightness;
+      uniform float noiseIntensity;
+      uniform float blending;
+      uniform float edgeBoost;
+      uniform float edgeStrength;
+      varying vec2 vUv;
+
+      float fastRand(vec2 co) {
+        return fract(sin(dot(co, vec2(12.9898, 78.233))) * 43758.5453);
+      }
+
+      float fastNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(fastRand(i), fastRand(i + vec2(1.0, 0.0)), f.x),
+          mix(fastRand(i + vec2(0.0, 1.0)), fastRand(i + vec2(1.0, 1.0)), f.x),
+          f.y
+        );
+      }
+
+      float getShape(vec2 coord, float size, float shapeType) {
+        if (shapeType < 1.5) return step(length(coord), size);
+        else if (shapeType < 2.5) return step(length(coord * vec2(0.7, 1.3)), size);
+        else if (shapeType < 3.5) return step(abs(coord.x), size);
+        else return step(max(abs(coord.x), abs(coord.y)), size);
+      }
+
+      vec2 rotateCoord(vec2 coord, float angle) {
+        float s = sin(angle);
+        float c = cos(angle);
+        return vec2(coord.x * c - coord.y * s, coord.x * s + coord.y * c);
+      }
+
+      float getDotPattern(vec2 coord, float angle, float spacing, float intensity) {
+        vec2 deformedCoord = coord + vec2(fastNoise(coord * 1.5 + time * 0.08)) * 0.06;
+        vec2 rotated = rotateCoord(deformedCoord, angle);
+        vec2 scaled = rotated * spacing * patternScale;
+        vec2 grid = mod(scaled, 2.0) - 1.0;
+        float pulse = 1.0 + sin(time * 0.4) * 0.04;
+        float size = 0.48 * pulse;
+        return getShape(grid, size * (1.0 + intensity), shape);
+      }
+
+      void main() {
+        vec2 offsetUv = vUv;
+        offsetUv = (offsetUv - 0.5) / textureScale + 0.5;
+        offsetUv += textureOffset;
+
+        vec4 texColor = texture2D(tDiffuse, offsetUv);
+        vec4 nextTexColor = texture2D(tNextDiffuse, offsetUv);
+        vec4 blendedTexColor = mix(texColor, nextTexColor, transitionProgress);
+
+        vec3 adjustedColor = blendedTexColor.rgb * brightness;
+        vec2 pixelCoord = vUv * resolution;
+        vec2 texel = vec2(1.0) / max(resolution, vec2(1.0));
+        vec3 cL = texture2D(tDiffuse, offsetUv - vec2(texel.x, 0.0)).rgb;
+        vec3 cR = texture2D(tDiffuse, offsetUv + vec2(texel.x, 0.0)).rgb;
+        vec3 cU = texture2D(tDiffuse, offsetUv - vec2(0.0, texel.y)).rgb;
+        vec3 cD = texture2D(tDiffuse, offsetUv + vec2(0.0, texel.y)).rgb;
+
+        float luma = dot(adjustedColor, vec3(0.299, 0.587, 0.114));
+        float chroma = length(adjustedColor - vec3(luma));
+        float motion = length(texColor.rgb - nextTexColor.rgb);
+        float gX = length(cR - cL);
+        float gY = length(cD - cU);
+        float edge = clamp((gX + gY) * 1.85, 0.0, 1.0);
+        float signal = clamp(0.06 + luma * 1.1 + chroma * 1.25 + motion * 1.45 + edge * 1.35, 0.0, 3.0);
+
+        vec2 warp = vec2(cR.r - cL.r, cD.g - cU.g) * (7.5 + 8.0 * edge + 5.0 * motion);
+        vec2 coord = pixelCoord * 0.02 + warp;
+
+        float rInt = clamp(adjustedColor.r * (0.7 + signal * 0.85), 0.0, 1.8);
+        float gInt = clamp(adjustedColor.g * (0.7 + signal * 0.85), 0.0, 1.8);
+        float bInt = clamp(adjustedColor.b * (0.7 + signal * 0.85), 0.0, 1.8);
+        float redDot = getDotPattern(coord, rotateR, 50.0 / radius, rInt);
+        float greenDot = getDotPattern(coord, rotateG, 50.0 / radius, gInt);
+        float blueDot = getDotPattern(coord, rotateB, 50.0 / radius, bInt);
+
+        vec3 patternColor = vec3(redDot, greenDot, blueDot);
+        vec3 inked = adjustedColor * (0.08 + patternColor * signal);
+        vec3 screened = 1.0 - (1.0 - adjustedColor) * (1.0 - patternColor * (0.28 + 0.48 * edge));
+        vec3 finalColor = mix(inked, screened, 0.20 + 0.35 * edge);
+        finalColor = mix(adjustedColor, finalColor, blending);
+
+        if (edgeBoost > 0.001) {
+          float localResponse = clamp(0.2 + luma * 1.05 + chroma * 1.15 + edge * (0.9 * edgeStrength), 0.0, 2.6);
+          vec3 edgeInked = adjustedColor * (0.24 + 0.76 * patternColor * localResponse);
+          vec3 edgeScreened = 1.0 - (1.0 - adjustedColor) * (1.0 - patternColor * 0.42 * localResponse);
+          vec3 edgeMix = mix(edgeInked, edgeScreened, 0.28);
+          finalColor = mix(finalColor, edgeMix, edgeBoost * (0.7 + 0.3 * edge));
+        }
+
+        if (noiseIntensity > 0.001) {
+          float n = fastNoise(vUv * 800.0 + time * 0.8);
+          finalColor = mix(finalColor, vec3(n), noiseIntensity * 0.8);
+        }
+
+        gl_FragColor = vec4(finalColor, blendedTexColor.a);
+      }
+    `;
+
+    function compileShader(type, src) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, src);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        const info = gl.getShaderInfoLog(shader);
+        gl.deleteShader(shader);
+        throw new Error("Shader compile error: " + info);
+      }
+      return shader;
+    }
+
+    function createProgram(vsSrc, fsSrc) {
+      const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+      const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+      const program = gl.createProgram();
+      gl.attachShader(program, vs);
+      gl.attachShader(program, fs);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        throw new Error("Program link error: " + gl.getProgramInfoLog(program));
+      }
+      return program;
+    }
+
+    const program = createProgram(vertexSrc, fragSrc);
+    gl.useProgram(program);
+
+    const posLoc = gl.getAttribLocation(program, "a_pos");
+    const uniforms = {
+      tDiffuse: gl.getUniformLocation(program, "tDiffuse"),
+      tNextDiffuse: gl.getUniformLocation(program, "tNextDiffuse"),
+      transitionProgress: gl.getUniformLocation(program, "transitionProgress"),
+      time: gl.getUniformLocation(program, "time"),
+      textureOffset: gl.getUniformLocation(program, "textureOffset"),
+      textureScale: gl.getUniformLocation(program, "textureScale"),
+      resolution: gl.getUniformLocation(program, "resolution"),
+      shape: gl.getUniformLocation(program, "shape"),
+      radius: gl.getUniformLocation(program, "radius"),
+      rotateR: gl.getUniformLocation(program, "rotateR"),
+      rotateG: gl.getUniformLocation(program, "rotateG"),
+      rotateB: gl.getUniformLocation(program, "rotateB"),
+      patternScale: gl.getUniformLocation(program, "patternScale"),
+      brightness: gl.getUniformLocation(program, "brightness"),
+      noiseIntensity: gl.getUniformLocation(program, "noiseIntensity"),
+      blending: gl.getUniformLocation(program, "blending")
+      ,
+      edgeBoost: gl.getUniformLocation(program, "edgeBoost"),
+      edgeStrength: gl.getUniformLocation(program, "edgeStrength")
+    };
+
+    const quad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([
+        -1, -1,
+         1, -1,
+        -1,  1,
+        -1,  1,
+         1, -1,
+         1,  1
+      ]),
+      gl.STATIC_DRAW
+    );
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+    function createTextureUnit(unit) {
+      const texture = gl.createTexture();
+      gl.activeTexture(unit);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      return texture;
+    }
+
+    const textureA = createTextureUnit(gl.TEXTURE0);
+    const textureB = createTextureUnit(gl.TEXTURE1);
+    let texCurrent = textureA;
+    let texPrevious = textureB;
+    let hasVideoFrame = false;
+    gl.uniform1i(uniforms.tDiffuse, 0);
+    gl.uniform1i(uniforms.tNextDiffuse, 1);
+
+    function resizeCanvas() {
+      const w = Math.max(640, canvas.clientWidth);
+      const h = Math.floor(w * 9 / 16);
+      canvas.width = w;
+      canvas.height = h;
+      gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+
+    window.addEventListener("resize", resizeCanvas);
+    resizeCanvas();
+
+    function updateVideoTexture() {
+      if (video.readyState >= 2) {
+        [texPrevious, texCurrent] = [texCurrent, texPrevious];
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texCurrent);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, texPrevious);
+        if (!hasVideoFrame) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+          hasVideoFrame = true;
+        }
+      }
+    }
+
+    let shaderTime = 0;
+    function render() {
+      resizeCanvas();
+      updateVideoTexture();
+      gl.useProgram(program);
+      shaderTime += 0.01 * parseFloat(speedInput.value);
+      const intensity = parseFloat(intensityInput.value);
+      const tx = 0.0;
+      const ty = 0.0;
+
+      const motionBlend = parseFloat(motionBlendInput.value);
+      gl.uniform1f(uniforms.transitionProgress, hasVideoFrame ? motionBlend : 0.0);
+      gl.uniform1f(uniforms.time, shaderTime);
+      gl.uniform2f(uniforms.textureOffset, tx, ty);
+      gl.uniform1f(uniforms.textureScale, 1.15);
+      gl.uniform2f(uniforms.resolution, canvas.width, canvas.height);
+      gl.uniform1f(uniforms.shape, 1.0);
+      gl.uniform1f(uniforms.radius, 1.3);
+      gl.uniform1f(uniforms.rotateR, 0.26);
+      gl.uniform1f(uniforms.rotateG, 0.61);
+      gl.uniform1f(uniforms.rotateB, 1.05);
+      gl.uniform1f(uniforms.patternScale, 2.0);
+      gl.uniform1f(uniforms.brightness, 1.2);
+      gl.uniform1f(uniforms.noiseIntensity, 0.05 * (0.2 + intensity * 1.6));
+      gl.uniform1f(uniforms.blending, 0.7 * (0.5 + intensity * 0.9));
+      gl.uniform1f(uniforms.edgeBoost, edgeBoostToggle.checked ? 0.95 : 0.0);
+      gl.uniform1f(uniforms.edgeStrength, parseFloat(edgeStrengthInput.value));
+
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      requestAnimationFrame(render);
+    }
+    requestAnimationFrame(render);
+
+    fileInput.addEventListener("change", (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      const url = URL.createObjectURL(file);
+      video.src = url;
+      hasVideoFrame = false;
+      currentVideoName = file.name.replace(/\.[^/.]+$/, "") || "shaded-video";
+      setStatus("Video loaded. Press Play or Export.");
+      syncExportUi();
+      video.play().catch(() => {});
+    });
+
+    playPauseBtn.addEventListener("click", () => {
+      if (video.paused) video.play().catch(() => {});
+      else video.pause();
+    });
+
+    canvas.addEventListener("click", () => {
+      if (video.paused) video.play().catch(() => {});
+    });
+
+    function getExportMimeType() {
+      const candidates = [
+        "video/webm;codecs=vp8",
+        "video/webm;codecs=vp9",
+        "video/webm"
+      ];
+      for (const type of candidates) {
+        if (MediaRecorder.isTypeSupported(type)) return type;
+      }
+      return "";
+    }
+
+    function syncExportUi() {
+      exportBitrateVal.textContent = exportBitrateInput.value;
+      exportFpsVal.textContent = exportFpsInput.value;
+      edgeStrengthVal.textContent = edgeStrengthInput.value;
+      motionBlendVal.textContent = motionBlendInput.value;
+
+      const mbps = parseInt(exportBitrateInput.value, 10) || 12;
+      const secs = Number.isFinite(video.duration) ? video.duration : 5;
+      const estMb = (mbps * secs) / 8;
+      exportEstimateEl.textContent = `Est. size: ~${estMb.toFixed(1)} MB`;
+    }
+    exportBitrateInput.addEventListener("input", syncExportUi);
+    exportFpsInput.addEventListener("input", syncExportUi);
+    edgeStrengthInput.addEventListener("input", syncExportUi);
+    motionBlendInput.addEventListener("input", syncExportUi);
+    syncExportUi();
+
+    function chooseExportConfig() {
+      const preferred = getExportMimeType();
+      const bitrateMbps = Math.max(4, Math.min(40, parseInt(exportBitrateInput.value, 10) || 12));
+      const configs = [];
+      if (preferred) {
+        configs.push({ mimeType: preferred, bps: bitrateMbps * 1_000_000 });
+        configs.push({ mimeType: preferred, bps: Math.max(4, Math.floor(bitrateMbps * 0.65)) * 1_000_000 });
+      }
+      configs.push({ mimeType: "video/webm;codecs=vp8", bps: 8_000_000 });
+      configs.push({ mimeType: "video/webm", bps: 8_000_000 });
+      configs.push({ mimeType: "", bps: 6_000_000 });
+      return configs;
+    }
+
+    function tryCreateRecorder(stream) {
+      const configs = chooseExportConfig();
+      for (const cfg of configs) {
+        try {
+          const options = { videoBitsPerSecond: cfg.bps };
+          if (cfg.mimeType) options.mimeType = cfg.mimeType;
+          const recorder = new MediaRecorder(stream, options);
+          return { recorder, cfg };
+        } catch (_) {}
+      }
+      throw new Error("Could not create MediaRecorder with any configuration.");
+    }
+
+    async function exportShadedVideo() {
+      if (!video.src) {
+        setStatus("Load a video first.");
+        return;
+      }
+      if (!video.duration || !Number.isFinite(video.duration)) {
+        setStatus("Video metadata is not ready yet. Try again in a moment.");
+        return;
+      }
+      if (typeof MediaRecorder === "undefined") {
+        setStatus("MediaRecorder is not supported in this browser.");
+        return;
+      }
+
+      exportBtn.disabled = true;
+      const originalLoop = video.loop;
+      const originalMuted = video.muted;
+      const originalTime = video.currentTime;
+      const originalPaused = video.paused;
+
+      try {
+        setStatus("Preparing export...");
+        video.loop = false;
+        video.muted = true;
+        video.currentTime = 0;
+
+        const exportFps = Math.max(24, Math.min(60, parseInt(exportFpsInput.value, 10) || 30));
+        const stream = canvas.captureStream(exportFps);
+        const { recorder, cfg } = tryCreateRecorder(stream);
+        const exportMbps = Math.round(cfg.bps / 1_000_000);
+        setStatus(`Exporting... ${exportMbps} Mbps @ ${exportFps} fps`);
+        const chunks = [];
+
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) chunks.push(e.data);
+        };
+
+        const done = new Promise((resolve, reject) => {
+          recorder.onerror = (e) => reject(e.error || new Error("Recorder error"));
+          recorder.onstop = () => resolve();
+        });
+
+        let safetyTimer = null;
+        const stopWhenEnded = () => {
+          if (recorder.state !== "inactive") recorder.stop();
+          video.removeEventListener("ended", stopWhenEnded);
+          if (safetyTimer) clearTimeout(safetyTimer);
+        };
+        video.addEventListener("ended", stopWhenEnded, { once: true });
+
+        recorder.start(1000);
+        const safetyMs = Math.max(3000, Math.ceil((video.duration || 0) * 1000) + 2500);
+        safetyTimer = setTimeout(() => {
+          if (recorder.state !== "inactive") recorder.stop();
+        }, safetyMs);
+        await video.play();
+        await done;
+
+        if (!chunks.length) {
+          throw new Error("Recorder returned no data chunks.");
+        }
+        const blobType = recorder.mimeType || "video/webm";
+        const blob = new Blob(chunks, { type: blobType });
+        const outUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = outUrl;
+        a.download = `${currentVideoName}-shaded.webm`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(outUrl), 5000);
+        setStatus(`Export complete: ${a.download} (${exportMbps} Mbps @ ${exportFps} fps)`);
+      } catch (err) {
+        console.error(err);
+        setStatus(`Export failed: ${err && err.message ? err.message : "unknown error"}`);
+      } finally {
+        video.loop = originalLoop;
+        video.muted = originalMuted;
+        if (Number.isFinite(originalTime)) video.currentTime = originalTime;
+        if (!originalPaused) video.play().catch(() => {});
+        exportBtn.disabled = false;
+      }
+    }
+
+    exportBtn.addEventListener("click", () => {
+      exportShadedVideo();
+    });
+  </script>
+</body>
+</html>

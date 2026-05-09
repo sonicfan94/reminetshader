@@ -1,0 +1,107 @@
+
+		uniform sampler2D tDiffuse;
+		uniform sampler2D tNextDiffuse;
+		uniform float transitionProgress;
+		uniform float time;
+		uniform vec2 textureOffset;
+		uniform float textureScale;
+		uniform vec2 resolution;
+		uniform float shape;
+		uniform float radius;
+		uniform float rotateR;
+		uniform float rotateG;
+		uniform float rotateB;
+		uniform float patternScale;
+		uniform float brightness;
+		uniform float noiseIntensity;
+		uniform float blending;
+		varying vec2 vUv;
+	
+		const float PI = 3.1415926535897932384626433832795;
+	
+		// Optimized noise function with fewer calculations
+		float fastRand(vec2 co) {
+			return fract(sin(dot(co, vec2(12.9898, 78.233))) * 43758.5453);
+		}
+	
+		// Simplified noise for better performance
+		float fastNoise(vec2 p) {
+			vec2 i = floor(p);
+			vec2 f = fract(p);
+			f = f * f * (3.0 - 2.0 * f); // Smooth interpolation
+			
+			return mix(
+				mix(fastRand(i), fastRand(i + vec2(1.0, 0.0)), f.x),
+				mix(fastRand(i + vec2(0.0, 1.0)), fastRand(i + vec2(1.0, 1.0)), f.x),
+				f.y
+			);
+		}
+	
+		// Get shape
+		float getShape(vec2 coord, float size, float shapeType) {
+			if (shapeType < 1.5) return step(length(coord), size); // Circle
+			else if (shapeType < 2.5) return step(length(coord * vec2(0.7, 1.3)), size); // Ellipse
+			else if (shapeType < 3.5) return step(abs(coord.x), size); // Line
+			else return step(max(abs(coord.x), abs(coord.y)), size); // Square
+		}
+	
+		// Rotate coordinates
+		vec2 rotateCoord(vec2 coord, float angle) {
+			float s = sin(angle);
+			float c = cos(angle);
+			return vec2(coord.x * c - coord.y * s, coord.x * s + coord.y * c);
+		}
+	
+		// Optimized dot pattern with cached calculations
+		float getDotPattern(vec2 coord, float angle, float spacing, float intensity) {
+			// Reduce noise calculation frequency
+			vec2 deformedCoord = coord + vec2(fastNoise(coord * 1.5 + time * 0.08)) * 0.06;
+			
+			vec2 rotated = rotateCoord(deformedCoord, angle);
+			vec2 scaled = rotated * spacing * patternScale;
+			vec2 grid = mod(scaled, 2.0) - 1.0;
+			
+			// Simpler pulse calculation
+			float pulse = 1.0 + sin(time * 0.4) * 0.04;
+			float size = 0.48 * pulse; // Slightly smaller for performance
+			return getShape(grid, size * (1.0 + intensity), shape);
+		}
+	
+		void main() {
+			// Apply internal texture offset for parallax while keeping canvas fixed
+			vec2 offsetUv = vUv;
+			
+			// Apply texture scale and offset for internal parallax movement
+			offsetUv = (offsetUv - 0.5) / textureScale + 0.5; // Scale from center
+			offsetUv += textureOffset; // Apply parallax offset
+			
+			// Get current and next textures with offset coordinates
+			vec4 texColor = texture2D(tDiffuse, offsetUv);
+			vec4 nextTexColor = texture2D(tNextDiffuse, offsetUv);
+			
+			// Blend between the two textures based on transition progress
+			vec4 blendedTexColor = mix(texColor, nextTexColor, transitionProgress);
+			
+			vec3 adjustedColor = blendedTexColor.rgb * brightness;
+			
+			// Use pixel coordinates instead of UV for consistent pattern scaling
+			vec2 pixelCoord = vUv * resolution;
+			// Scale down to get reasonable pattern size (adjust 0.02 to change base pattern density)
+			vec2 coord = pixelCoord * 0.02;
+			
+			float redDot = getDotPattern(coord, rotateR, 50.0 / radius, adjustedColor.r);
+			float greenDot = getDotPattern(coord, rotateG, 50.0 / radius, adjustedColor.g);
+			float blueDot = getDotPattern(coord, rotateB, 50.0 / radius, adjustedColor.b);
+			
+			vec3 patternColor = vec3(redDot, greenDot, blueDot);
+			vec3 finalColor = mix(adjustedColor, patternColor, blending);
+			
+			// Optimized noise application with reduced frequency
+			if (noiseIntensity > 0.001) {
+				float n = fastNoise(vUv * 800.0 + time * 0.8); // Reduced complexity
+				finalColor = mix(finalColor, vec3(n), noiseIntensity * 0.8);
+			}
+			
+			gl_FragColor = vec4(finalColor, blendedTexColor.a);
+		}
+	
